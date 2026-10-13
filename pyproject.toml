@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "naga_helper"
 version = "0.3.2"
 description = "Analyze reports of riichi mahjong AI NAGA and Mortal."
-readme = "README.md"
+readme = "README.MD"
 authors = [
     {name = "Jianing Shi", email = "1176827825@qq.com"}
 ]
@@ -39,4 +39,4 @@ include-package-data = true
 naga_helper = ["*.md", "*.txt"]
 
 [tool.setuptools.dynamic]
-readme = {file = "README.md", content-type = "text/markdown"}
+readme = {file = "README.MD", content-type = "text/markdown"}

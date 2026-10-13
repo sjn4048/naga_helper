@@ -119,6 +119,41 @@ class NormalizeTurnTest(unittest.TestCase):
         t = norm_turn(make_turn('tsumo', True, preds=[None], details=[[zeros37(), [0] * 10]]))
         self.assertEqual(t['dahai_pred'], [None])   # detail 损坏：不当作“无预测”填 0
 
+    def test_detail_field_none_treated_as_missing(self):
+        # dahai_detail 字段存在但值为 None：与字段不存在等价，按“没有 detail”处理
+        t = make_turn('tsumo', True, preds=[None, [3] * 34])
+        t['dahai_detail'] = None
+        norm_turn(t)
+        self.assertEqual(t['dahai_pred'], [[0] * 34, [3] * 34])
+        self.assertIsNone(t['dahai_detail'])
+
+    def test_invalid_detail_container_untouched(self):
+        # 坏容器 / 长度与 dahai_pred 不一致的列表：整局面不改，即使是已立直摸牌也不填 0
+        a = zeros37(); a[0] = 1
+        cases = {
+            'dict': {'0': None},
+            'dict（含合法 detail）': {'0': detail(a, zeros37())},
+            '字符串': 'broken',
+            '整数': 42,
+            '空列表': [],
+            '截断列表（越界）': [None],
+            '截断列表（含合法 detail）': [detail(a, zeros37())],
+            '过长列表': [None, None, None],
+        }
+        for name, d in cases.items():
+            with self.subTest(name):
+                t = make_turn('tsumo', True, preds=[None, None])
+                t['dahai_detail'] = d
+                before = copy.deepcopy(t)
+                norm_turn(t)
+                self.assertEqual(t, before)
+
+    def test_invalid_detail_container_untouched_when_not_riichi(self):
+        t = make_turn('tsumo', False, preds=[None])
+        t['dahai_detail'] = 'broken'
+        norm_turn(t)
+        self.assertEqual(t['dahai_pred'], [None])
+
     def test_missing_dahai_pred_field_untouched(self):
         a = zeros37(); a[0] = 1
         t = norm_turn(make_turn('tsumo', True, preds=None, details=[detail(a, zeros37())]))

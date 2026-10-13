@@ -209,7 +209,8 @@ def _normalize_turn_dahai_pred(turn: dict) -> None:
 
     只处理两种已确认的新写法，其余一律保持原样（解析时会照常报错，不会被静默当成 0）：
       1. ``dahai_pred[i] is None`` 且 ``dahai_detail[i]`` 是合法 2×37：合成 34 维总概率。
-      2. ``dahai_pred[i] is None``、对应 detail 缺失，且该局面是已立直后的摸牌
+      2. ``dahai_pred[i] is None``、对应 detail 缺失（字段不存在 / 为 None / 合法列表里该槽位为 None），
+         且该局面是已立直后的摸牌
          （``info.msg.type == 'tsumo'`` 且 ``info.msg.reached is True``）：写 34 维全 0，
          与旧类型对“没有切牌选择”的表示一致。
     """
@@ -220,16 +221,23 @@ def _normalize_turn_dahai_pred(turn: dict) -> None:
     details = turn.get('dahai_detail')
     msg = (turn.get('info') or {}).get('msg') or {}
     riichi_tsumo = msg.get('type') == 'tsumo' and msg.get('reached') is True
+    # detail 字段的三种状态：
+    #   - 缺失：字段不存在，或值为 None（与不存在等价，按“没有 detail”处理）
+    #   - 合法容器：list，且长度与 dahai_pred 一致（每个类型一个槽位）
+    #   - 非法容器：其他任何情况（dict、字符串、数字、长度不一致的 list 等），整局面不做任何修改
+    if details is not None and not (isinstance(details, list) and len(details) == len(preds)):
+        return
     for i, p in enumerate(preds):
         if p is not None:
             continue
-        has_detail_slot = isinstance(details, list) and i < len(details) and details[i] is not None
-        if has_detail_slot:
-            converted = _dahai_detail_to_pred(details[i])
+        slot = details[i] if details is not None else None
+        if slot is not None:
+            converted = _dahai_detail_to_pred(slot)
             if converted is not None:
                 preds[i] = converted
-            # detail 存在但格式不合法：保持 None，不猜测
+            # 槽位有值但格式不合法：保持 None，不猜测
         elif riichi_tsumo:
+            # detail 字段缺失，或合法容器里对应槽位为 None
             preds[i] = [0] * 34
 
 
