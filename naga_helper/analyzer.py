@@ -173,6 +173,79 @@ def _normalize_naga_types_keys(naga_types: dict) -> dict:
     return fixed
 
 
+# ---- 切牌概率格式兼容 ----
+#
+# NAGA 2026-10 新增的类型（アナンタ、ウロボロス）与旧类型的切牌概率写法不同：
+#   - 旧类型：``dahai_pred[i]`` 为 34 维整数（合计约 1e4）；已立直后的摸牌没有切牌选择，
+#     写全 0（解析时 ``sum == 0`` 视为“没有切牌预测”）。
+#   - 新类型：``dahai_pred[i]`` 为 None，真实数据在 ``dahai_detail[i] = [不立直 37 维, 立直 37 维]``
+#     （37 维 = 34 种牌 + 赤 5m/5p/5s）；已立直后的摸牌 ``dahai_pred[i]`` 为 None 且没有 detail。
+# 下面把新写法规范成旧写法，解析和 Mortal 合并都只需要处理 34 维 dahai_pred。
+_DAHAI_DETAIL_WIDTH = 37
+_AKA_TO_NORMAL = ((34, 4), (35, 13), (36, 22))  # 赤5m/5p/5s 的下标 -> 普通 5m/5p/5s 的下标
+
+
+def _is_prob_list(v, n: int) -> bool:
+    """长度为 n、元素都是有限非负数（排除 bool、NaN、inf、负数）的 list。"""
+    return (isinstance(v, list) and len(v) == n
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                    and math.isfinite(x) and x >= 0 for x in v))
+
+
+def _dahai_detail_to_pred(detail):
+    """把合法的 ``[不立直 37 维, 立直 37 维]`` 合成 34 维切牌总概率；格式不合法时返回 None。"""
+    if not (isinstance(detail, list) and len(detail) == 2
+            and all(_is_prob_list(r, _DAHAI_DETAIL_WIDTH) for r in detail)):
+        return None
+    total = [a + b for a, b in zip(detail[0], detail[1])]
+    out = total[:34]
+    for aka, normal in _AKA_TO_NORMAL:
+        out[normal] += total[aka]
+    return out
+
+
+def _normalize_turn_dahai_pred(turn: dict) -> None:
+    """就地规范单个局面的 ``dahai_pred``（幂等）。
+
+    只处理两种已确认的新写法，其余一律保持原样（解析时会照常报错，不会被静默当成 0）：
+      1. ``dahai_pred[i] is None`` 且 ``dahai_detail[i]`` 是合法 2×37：合成 34 维总概率。
+      2. ``dahai_pred[i] is None``、对应 detail 缺失，且该局面是已立直后的摸牌
+         （``info.msg.type == 'tsumo'`` 且 ``info.msg.reached is True``）：写 34 维全 0，
+         与旧类型对“没有切牌选择”的表示一致。
+    """
+    preds = turn.get('dahai_pred')
+    if not isinstance(preds, list):
+        # 没有 dahai_pred 字段的局面（如对手切牌）本来就不需要切牌预测，不凭空补
+        return
+    details = turn.get('dahai_detail')
+    msg = (turn.get('info') or {}).get('msg') or {}
+    riichi_tsumo = msg.get('type') == 'tsumo' and msg.get('reached') is True
+    for i, p in enumerate(preds):
+        if p is not None:
+            continue
+        has_detail_slot = isinstance(details, list) and i < len(details) and details[i] is not None
+        if has_detail_slot:
+            converted = _dahai_detail_to_pred(details[i])
+            if converted is not None:
+                preds[i] = converted
+            # detail 存在但格式不合法：保持 None，不猜测
+        elif riichi_tsumo:
+            preds[i] = [0] * 34
+
+
+def _normalize_pred_formats(var_dict: dict) -> None:
+    """就地规范 var_dict['pred'] 里所有局面的切牌概率写法（幂等）。"""
+    pred = var_dict.get('pred')
+    if not isinstance(pred, list):
+        return
+    for game in pred:
+        if not isinstance(game, list):
+            continue
+        for turn in game:
+            if isinstance(turn, dict):
+                _normalize_turn_dahai_pred(turn)
+
+
 def _get_naga_var(text: str) -> dict[str, ...]:
     soup = BeautifulSoup(text, 'html.parser')
     # read variables
@@ -290,8 +363,10 @@ def merge_mortal_to_naga_data(naga_data: dict, m_text: str, m_model: str = None)
 
     返回 merge 后的 camelCase 变量字典（与 `_get_naga_var` 兼容）。
     若解析 Mortal 失败，则返回原始 var_dict。
+    不修改传入的 ``naga_data``（0.3.1 及之前会就地改动其中的 pred 等列表）。
     """
-    var_dict = naga_data_to_var_dict(naga_data)
+    import copy
+    var_dict = naga_data_to_var_dict(copy.deepcopy(naga_data))
     try:
         mortal_data = json.loads(m_text)
     except json.decoder.JSONDecodeError:
@@ -310,6 +385,8 @@ def _merge_mortal_into_var_dict(naga_dict: dict, mortal_data: dict, m_model: str
     # 幂等的 normalize，覆盖直接喂 var_dict 进来的 caller。
     if isinstance(naga_dict.get('nagaTypes'), dict):
         naga_dict['nagaTypes'] = _normalize_naga_types_keys(naga_dict['nagaTypes'])
+    # 新类型的切牌概率写法先规范成 34 维，否则下面给每个局面追加 Mortal 位时会照搬 None
+    _normalize_pred_formats(naga_dict)
 
     can_merge = _check_if_can_merge(naga_dict['pred'], mortal_data)
 
@@ -712,6 +789,7 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
     """
     import copy
     variables_dict = copy.deepcopy(variables_dict)
+    _normalize_pred_formats(variables_dict)
 
     stc = Shanten()
 
