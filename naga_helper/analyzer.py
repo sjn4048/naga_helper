@@ -788,6 +788,104 @@ def parse_report_from_data(data: dict) -> dict:
     return _parse_report_from_var_dict(naga_data_to_var_dict(data))
 
 
+def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
+    """Viewer similarity (classic 1.3.7 / 3D 20261110), independent of other metrics.
+
+    The report's recommended discard is authoritative, not argmax after folding
+    red fives. Probabilities are fixed-point /10000, not conditioned on discarding.
+    Missing model/seat coverage remains 0 (not a synthetic perfect Mortal score).
+    """
+    models = list(naga_types)
+    counts = [0] * 4
+    losses = [{i: 0.0 for i in models} for _ in range(4)]
+    covered = [{i: False for i in models} for _ in range(4)]
+
+    def slot(values, i):
+        if values is None:
+            return None
+        if not isinstance(values, list):
+            raise ValueError('Invalid NAGA similarity model array')
+        return values[i] if i < len(values) else None
+
+    def probability(value):
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not math.isfinite(value) or value < 0):
+            raise ValueError('Invalid NAGA similarity probability')
+        return value / 10000
+
+    new_types = {i: any(slot(turn.get('dahai_detail'), i) is not None
+                        for game in pred for turn in game) for i in models}
+    for game in pred:
+        for turn in game:
+            msg = turn['info']['msg']
+            real = msg.get('real_dahai')
+            if (msg['type'] not in ('tsumo', 'chi', 'pon') or not real
+                    or real == '?' or msg.get('reached')):
+                continue
+            seat = msg['actor']
+            if real not in _naga_B or type(seat) is not int or seat not in range(4):
+                raise ValueError('Invalid NAGA similarity discard or seat')
+            counts[seat] += 1
+            real_idx = int(_naga_B[real])
+            for i in models:
+                detail = slot(turn.get('dahai_detail'), i)
+                raw = slot(turn.get('dahai_pred'), i)
+                if detail is not None:
+                    # kt requires the outer dahai_pred array even for detail-only
+                    # models (whose individual entries are null). Do not silently
+                    # invent probabilities for an incomplete report.
+                    if not isinstance(turn.get('dahai_pred'), list):
+                        raise ValueError('Missing NAGA similarity discard array')
+                    values = _dahai_detail_to_pred(detail)
+                    if values is None:
+                        raise ValueError('Invalid NAGA similarity discard detail')
+                elif raw is None:
+                    values = [0] * 34
+                elif _is_prob_list(raw, 34):
+                    values = raw
+                else:
+                    raise ValueError('Invalid NAGA similarity discard probabilities')
+                recommended = slot(msg.get('pred_dahai'), i)
+                if recommended is None:
+                    # An explicit null is an official skip; an absent recommendation
+                    # alongside real predictions is an incomplete/unsupported report.
+                    if any(values) and (not isinstance(msg.get('pred_dahai'), list)
+                                        or i >= len(msg['pred_dahai'])):
+                        raise ValueError('Missing NAGA similarity recommended discard')
+                    continue
+                if recommended not in _naga_B or recommended == '?':
+                    raise ValueError('Invalid NAGA similarity recommended discard')
+                predicted_idx = int(_naga_B[recommended])
+                covered[seat][i] |= any(values)
+                if new_types[i]:
+                    # The viewer compares the single recommended 37-tile action
+                    # against win/abort/kan, before merging red fives or reach mass.
+                    special = []
+                    hora = turn.get('hora') or {}
+                    win = slot(hora.get(str(seat), hora.get(seat)), i)
+                    abort = slot(turn.get('kyushu'), i)
+                    for value in (win, abort):
+                        if value is not None:
+                            special.append(probability(value))
+                    for key in ('ankan_pai', 'kakan_pai'):
+                        choices = slot(turn.get(key), i)
+                        if choices is not None:
+                            special.extend(probability(v) for v in choices.values())
+                    if detail is not None:
+                        detail_idx = {'5mr': 34, '5pr': 35, '5sr': 36}.get(recommended, predicted_idx)
+                        best = max(probability(detail[0][detail_idx]), probability(detail[1][detail_idx]))
+                    else:
+                        best = 1 - sum(special)
+                    if any(value > best for value in special):
+                        covered[seat][i] = True
+                        continue
+                if real_idx != predicted_idx:
+                    losses[seat][i] += abs(values[real_idx] / 10000 - values[predicted_idx] / 10000)
+    rates = [{i: (counts[s] - losses[s][i]) / counts[s] * 100
+              if counts[s] and covered[s][i] else 0.0 for i in models} for s in range(4)]
+    return {'counts': counts, 'losses': losses, 'rates': rates}
+
+
 def _parse_report_from_var_dict(variables_dict: dict) -> dict:
     """parse_report 的实际实现：在 camelCase 变量字典上跑统计。
 
@@ -806,7 +904,6 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
     difficulty_rate = defaultdict(lambda: defaultdict(float))
     bad_moves = defaultdict(lambda: defaultdict(int))
     bad_moves_info = defaultdict(lambda: defaultdict(list))
-    naga_rate = defaultdict(lambda: defaultdict(float))
     deal_in_avoided_count = defaultdict(lambda: defaultdict(int))  # 避铳次数
     decision_danger = defaultdict(float)
     rank_uplift = defaultdict(float)
@@ -845,6 +942,8 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
         raise NotImplementedError('Does not support oldest naga reports')
     naga_types = {int(k): v for k, v in naga_types.items()}
     one_naga_idx = list(naga_types.keys())[0]  # 当不需要指定nagaType的时候，随便用一个
+    similarity = _naga_similarity_stats(variables_dict['pred'], naga_types)
+    player_seats = {name: seat for seat, name in enumerate(player_names)}
 
     # 恶手解析
     # 当有人立直时不打危险牌
@@ -1026,7 +1125,6 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
                     all_bad_move = False
                 if not is_diff_move:
                     all_diff_move = False
-                naga_rate[naga_name][actor_name] += abs(norm_pred[real] - max(norm_pred))
                 decision_same[naga_name][actor_name] += int(pred == real)
                 clipped_pred = np.clip(norm_pred, 1e-10, 1 - 1e-10)
                 entropy = -np.sum(clipped_pred * np.log(clipped_pred))
@@ -1099,7 +1197,7 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
 
     ret = {}
     for k in decision_count.keys():
-        for naga_name in naga_types.values():
+        for naga_idx, naga_name in naga_types.items():
             if k not in ret:
                 ret[k] = {
                     'count': decision_count[k],
@@ -1116,15 +1214,11 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
             ret[k][naga_name] = {
                 'accuracy': round(decision_same[naga_name][k] / decision_count[k], 3),
                 'difficulty': round(difficulty_rate[naga_name][k] / decision_count[k], 3),
-                'rate': round(
-                    (decision_count[k] - naga_rate[naga_name][k]) / decision_count[k] * 100, 3),
+                'rate': round(similarity['rates'][player_seats[k]][naga_idx], 3),
                 'bad_rate': round(bad_moves[naga_name][k] / decision_count[k], 3),
                 'bad_info': bad_moves_info[naga_name][k],
                 'deal_in_avoided_count': deal_in_avoided_count[naga_name][k],
             }
-            # 特别的，如果accuracy为0，则rate也为0，这是因为Mortal只绑定了一个视角
-            if ret[k][naga_name]['accuracy'] == 0:
-                ret[k][naga_name]['rate'] = 0
             # check for rate NaN
             if ret[k][naga_name]['rate'] != ret[k][naga_name]['rate']:
                 ret[k][naga_name]['rate'] = 0
