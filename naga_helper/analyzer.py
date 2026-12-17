@@ -131,6 +131,8 @@ _NAGA_DATA_SNAKE_TO_CAMEL = {
     'naga_types': 'nagaTypes',
     'data_version': 'dataVersion',
     'report_info': 'reportInfo',
+    'eval_info': 'evalInfo',
+    'naga_type_versions': 'nagaTypeVersions',
     'custom_haihu': 'customHaihu',
 }
 
@@ -788,33 +790,103 @@ def parse_report_from_data(data: dict) -> dict:
     return _parse_report_from_var_dict(naga_data_to_var_dict(data))
 
 
+def _naga_tile_index(tile: str) -> int:
+    if tile in _naga_B:
+        return int(_naga_B[tile])
+    raise ValueError('Invalid NAGA tile')
+
+
+def _naga_best_special_action(turn: dict, model_idx: int) -> tuple[str, float | None]:
+    """Return the official first candidate among discard/reach and special actions."""
+    msg = turn['info']['msg']
+    candidates = []
+    hora = turn.get('hora') or {}
+    win = slot_model(hora.get(str(msg.get('actor')), hora.get(msg.get('actor'))), model_idx)
+    if win is not None:
+        candidates.append(('hora', _naga_probability(win)))
+    kyushu = slot_model(turn.get('kyushu'), model_idx)
+    if kyushu is not None:
+        candidates.append(('kyushu', _naga_probability(kyushu)))
+    for action in ('ankan_pai', 'kakan_pai'):
+        choices = slot_model(turn.get(action), model_idx)
+        if isinstance(choices, dict):
+            for value in choices.values():
+                candidates.append((action, _naga_probability(value)))
+
+    recommended = msg.get('pred_dahai')
+    recommended = slot_model(recommended, model_idx)
+    detail = slot_model(turn.get('dahai_detail'), model_idx)
+    discard_probability = None
+    if recommended is not None and recommended not in ('?', None):
+        if detail is not None:
+            tile_idx = {'5mr': 34, '5pr': 35, '5sr': 36}.get(
+                recommended, _naga_tile_index(recommended))
+            discard_probability = max(
+                _naga_probability(detail[0][tile_idx]),
+                _naga_probability(detail[1][tile_idx]),
+            )
+        else:
+            special_sum = sum(value for _, value in candidates if value is not None)
+            discard_probability = max(0.0, 1.0 - special_sum)
+            # Official legacy reports use reach as an additional special action.
+            reach = slot_model(turn.get('reach'), model_idx)
+            if reach is not None:
+                candidates.append(('reach', _naga_probability(reach)))
+    if discard_probability is not None:
+        candidates.append(('dahai', discard_probability))
+    if not candidates:
+        return 'dahai', None
+    # JS reduce keeps the first item on ties. Hora/kyushu/kan precede discard;
+    # for the two discard rows, reach wins an equal comparison only when its row
+    # is strictly greater in the dedicated detail calculation below.
+    best_action, best_value = candidates[0]
+    for action, value in candidates[1:]:
+        if value > best_value:
+            best_action, best_value = action, value
+    if detail is not None and recommended is not None and recommended not in ('?', None):
+        tile_idx = {'5mr': 34, '5pr': 35, '5sr': 36}.get(
+            recommended, _naga_tile_index(recommended))
+        if _naga_probability(detail[1][tile_idx]) > _naga_probability(detail[0][tile_idx]):
+            if best_action == 'dahai':
+                best_action = 'reach'
+    return best_action, best_value
+
+
+def slot_model(values, model_idx: int):
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        raise ValueError('Invalid NAGA model array')
+    return values[model_idx] if model_idx < len(values) else None
+
+
+def _naga_probability(value) -> float:
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not math.isfinite(value) or value < 0):
+        raise ValueError('Invalid NAGA probability')
+    return value / 10000
+
+
 def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
-    """Viewer similarity (classic 1.3.7 / 3D 20261110), independent of other metrics.
+    """Official raw similarity, accuracy denominator and legacy bad-rate base.
 
     The report's recommended discard is authoritative, not argmax after folding
-    red fives. Probabilities are fixed-point /10000, not conditioned on discarding.
-    Missing model/seat coverage remains 0 (not a synthetic perfect Mortal score).
+    red fives. New models exclude turns whose first candidate is win/kyushu/kan
+    from both accuracy and similarity. Missing model recommendations do not
+    create synthetic predictions.
     """
     models = list(naga_types)
     counts = [0] * 4
-    losses = [{i: 0.0 for i in models} for _ in range(4)]
     covered = [{i: False for i in models} for _ in range(4)]
-
-    def slot(values, i):
-        if values is None:
-            return None
-        if not isinstance(values, list):
-            raise ValueError('Invalid NAGA similarity model array')
-        return values[i] if i < len(values) else None
-
-    def probability(value):
-        if (not isinstance(value, (int, float)) or isinstance(value, bool)
-                or not math.isfinite(value) or value < 0):
-            raise ValueError('Invalid NAGA similarity probability')
-        return value / 10000
-
-    new_types = {i: any(slot(turn.get('dahai_detail'), i) is not None
-                        for game in pred for turn in game) for i in models}
+    losses = [{i: 0.0 for i in models} for _ in range(4)]
+    mismatch = [{i: 0 for i in models} for _ in range(4)]
+    bad = [{i: 0 for i in models} for _ in range(4)]
+    adjusted_losses = [{i: 0.0 for i in models} for _ in range(4)]
+    new_types = {
+        i: any(slot_model(turn.get('dahai_detail'), i) is not None
+               for game in pred for turn in game)
+        for i in models
+    }
     for game in pred:
         for turn in game:
             msg = turn['info']['msg']
@@ -825,15 +897,26 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
             seat = msg['actor']
             if real not in _naga_B or type(seat) is not int or seat not in range(4):
                 raise ValueError('Invalid NAGA similarity discard or seat')
+            real_idx = _naga_tile_index(real)
             counts[seat] += 1
-            real_idx = int(_naga_B[real])
             for i in models:
-                detail = slot(turn.get('dahai_detail'), i)
-                raw = slot(turn.get('dahai_pred'), i)
+                recommended = slot_model(msg.get('pred_dahai'), i)
+                if recommended is None:
+                    raw = slot_model(turn.get('dahai_pred'), i)
+                    detail = slot_model(turn.get('dahai_detail'), i)
+                    if ((any(raw) if isinstance(raw, list) else False)
+                            or detail is not None):
+                        raise ValueError('Missing NAGA recommended discard')
+                    continue
+                if recommended not in _naga_B or recommended == '?':
+                    raise ValueError('Invalid NAGA recommended discard')
+                if new_types[i]:
+                    action, _ = _naga_best_special_action(turn, i)
+                    if action not in ('dahai', 'reach'):
+                        continue
+                detail = slot_model(turn.get('dahai_detail'), i)
+                raw = slot_model(turn.get('dahai_pred'), i)
                 if detail is not None:
-                    # kt requires the outer dahai_pred array even for detail-only
-                    # models (whose individual entries are null). Do not silently
-                    # invent probabilities for an incomplete report.
                     if not isinstance(turn.get('dahai_pred'), list):
                         raise ValueError('Missing NAGA similarity discard array')
                     values = _dahai_detail_to_pred(detail)
@@ -845,45 +928,497 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
                     values = raw
                 else:
                     raise ValueError('Invalid NAGA similarity discard probabilities')
-                recommended = slot(msg.get('pred_dahai'), i)
-                if recommended is None:
-                    # An explicit null is an official skip; an absent recommendation
-                    # alongside real predictions is an incomplete/unsupported report.
-                    if any(values) and (not isinstance(msg.get('pred_dahai'), list)
-                                        or i >= len(msg['pred_dahai'])):
-                        raise ValueError('Missing NAGA similarity recommended discard')
-                    continue
-                if recommended not in _naga_B or recommended == '?':
-                    raise ValueError('Invalid NAGA similarity recommended discard')
-                predicted_idx = int(_naga_B[recommended])
+                predicted_idx = _naga_tile_index(recommended)
+                p_real = values[real_idx] / 10000
+                p_pred = values[predicted_idx] / 10000
                 covered[seat][i] |= any(values)
-                if new_types[i]:
-                    # The viewer compares the single recommended 37-tile action
-                    # against win/abort/kan, before merging red fives or reach mass.
-                    special = []
-                    hora = turn.get('hora') or {}
-                    win = slot(hora.get(str(seat), hora.get(seat)), i)
-                    abort = slot(turn.get('kyushu'), i)
-                    for value in (win, abort):
-                        if value is not None:
-                            special.append(probability(value))
-                    for key in ('ankan_pai', 'kakan_pai'):
-                        choices = slot(turn.get(key), i)
-                        if choices is not None:
-                            special.extend(probability(v) for v in choices.values())
-                    if detail is not None:
-                        detail_idx = {'5mr': 34, '5pr': 35, '5sr': 36}.get(recommended, predicted_idx)
-                        best = max(probability(detail[0][detail_idx]), probability(detail[1][detail_idx]))
-                    else:
-                        best = 1 - sum(special)
-                    if any(value > best for value in special):
-                        covered[seat][i] = True
-                        continue
                 if real_idx != predicted_idx:
-                    losses[seat][i] += abs(values[real_idx] / 10000 - values[predicted_idx] / 10000)
+                    losses[seat][i] += abs(p_real - p_pred)
+                    mismatch[seat][i] += 1
+                    if p_real < 0.05:
+                        bad[seat][i] += 1
+                # Official fe.u: adj[m][row][tile] is already a 34-vector.
+                # Do not fold red-five extensions 34/35/36 into indices 4/13/22.
+                adj_container = turn.get('dahai_adj')
+                adj_rows = slot_model(adj_container, i) if adj_container is not None else None
+                if isinstance(adj_rows, list) and len(adj_rows) >= 2:
+                    adj_values = []
+                    for tile_idx in (real_idx, predicted_idx):
+                        total = 0.0
+                        found = False
+                        for row in adj_rows[:2]:
+                            if not isinstance(row, list):
+                                continue
+                            # fe.u folds each red-five extension into its normal
+                            # index while building the 34-vector adj values.
+                            indices = {4: (4, 34), 13: (13, 35), 22: (22, 36)}.get(
+                                tile_idx, (tile_idx,))
+                            for idx in indices:
+                                if idx < len(row) and row[idx] is not None:
+                                    total += _naga_probability(row[idx])
+                                    found = True
+                        adj_values.append(total if found else None)
+                    if adj_values[0] is not None and adj_values[1] is not None:
+                        adjusted_losses[seat][i] += abs(adj_values[0] - adj_values[1])
     rates = [{i: (counts[s] - losses[s][i]) / counts[s] * 100
-              if counts[s] and covered[s][i] else 0.0 for i in models} for s in range(4)]
-    return {'counts': counts, 'losses': losses, 'rates': rates}
+              if counts[s] and covered[s][i] else 0.0 for i in models}
+             for s in range(4)]
+    adjusted_rates = [{i: (counts[s] - adjusted_losses[s][i]) / counts[s] * 100
+                       if counts[s] and covered[s][i] else 0.0 for i in models}
+                      for s in range(4)]
+    return {
+        'counts': counts,
+        'losses': losses,
+        'rates': rates,
+        'adjusted_losses': adjusted_losses,
+        'adjusted_rates': adjusted_rates,
+        'mismatch': mismatch,
+        'bad': bad,
+        'new_types': new_types,
+    }
+
+
+# ---- 損失ベース eval 指标（官方 1.3.29 Qe.diffBuild/evalDecision/evalSummary）----
+#
+# 原始字段全部是 1e4 定点：
+#   eval_real[i] / own_eval[i] / huro_eval[seat][i][action] =
+#       [adj, ge_top, conf, loss]（新报告可能带第 5 个 bool flag）
+#   dahai_adj / dahai_ge_top / dahai_bad_conf / dahai_loss[i][row][tile]
+# 官方 fe 模块把它们除以 1e4 后再使用。
+
+
+def _naga_eval_type_config(eval_info, model_idx: int) -> dict:
+    """官方 fe.LG：按类型取 rule/bad_rule/share/pt_mult，并保留“未配置”状态。
+
+    ``enabled`` 对应 fe.o / byAdj：只有 ``rule == "loss11"``，或未写 rule 且
+    ``bad_rule.loss_ge``、``bad_rule.conf_ge`` 都是有限数时，才是损失模型。
+    旧模型没有这两个阈值，不能臆造 0.6/0.95（尤其不能套到新 loss11 上）。
+    """
+    info = eval_info if isinstance(eval_info, dict) else {}
+    types = info.get('types')
+    type_cfg = {}
+    if isinstance(types, dict):
+        type_cfg = types.get(model_idx)
+        if type_cfg is None:
+            type_cfg = types.get(str(model_idx))
+        if not isinstance(type_cfg, dict):
+            type_cfg = {}
+    bad_rule = info.get('bad_rule') if isinstance(info.get('bad_rule'), dict) else {}
+    type_bad = type_cfg.get('bad_rule') if isinstance(type_cfg.get('bad_rule'), dict) else {}
+
+    def number(value):
+        # JS Number.isFinite：bool/null/字符串都不算有限数。
+        return (value if isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) else None)
+
+    # 官方 fe.LG 的阈值原样使用，不除 1e4：eval record 在 fe.u 里 /1e4，
+    # 因此实际报告下发的是 0.6 / 0.95 这类 0..1 阈值。
+    loss_ge = number(type_bad.get('loss_ge'))
+    conf_ge = number(type_bad.get('conf_ge'))
+    if loss_ge is None:
+        loss_ge = number(bad_rule.get('loss_ge'))
+    if conf_ge is None:
+        conf_ge = number(bad_rule.get('conf_ge'))
+    rule = type_cfg.get('rule')
+    enabled = rule == 'loss11' or (rule is None and loss_ge is not None and conf_ge is not None)
+    share = type_cfg.get('share')
+    # byFlag：loss11 且 share 缺省 / policy；显式其他 kind 时官方用 adj < adj_lt。
+    by_flag = enabled and (share is None or (isinstance(share, dict) and share.get('kind') == 'policy'))
+    adj_lt = number(type_bad.get('adj_lt'))
+    if adj_lt is None:
+        adj_lt = number(bad_rule.get('adj_lt'))
+    if adj_lt is None:
+        adj_lt = 0.05
+    conf_gt = number(bad_rule.get('conf_gt'))
+    if conf_gt is None:
+        conf_gt = 0.5
+    pt_mult = number(type_cfg.get('pt_mult'))
+    if pt_mult is None:
+        pt_mult = 30.0
+    return {
+        'enabled': enabled,
+        'loss_ge': loss_ge,
+        'conf_ge': conf_ge,
+        'conf_gt': conf_gt,
+        'by_flag': by_flag,
+        'adj_lt': adj_lt,
+        'pt_mult': pt_mult,
+        'scope': type_cfg.get('scope'),
+        'raw': type_cfg,
+    }
+
+
+def _naga_eval_record(value) -> dict | None:
+    """fe.u 的 n()：[adj, geTop, conf, loss] -> 0..1 dict；null 表示无此判断。"""
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple)) or len(value) < 4:
+        raise ValueError('Invalid NAGA eval record')
+    scaled = []
+    for item in value[:4]:
+        if (not isinstance(item, (int, float)) or isinstance(item, bool)
+                or not math.isfinite(item) or item < 0):
+            raise ValueError('Invalid NAGA eval value')
+        scaled.append(item / 10000)
+    flag = bool(value[4]) if len(value) > 4 and value[4] is not None else None
+    return {
+        'adj': scaled[0],
+        'ge_top': scaled[1],
+        'conf': scaled[2],
+        'loss': scaled[3],
+        'flag': flag,
+    }
+
+
+def _naga_eval_is_same(record: dict) -> bool:
+    """第一候选 geTop>=.99995 且 conf==0（官方 evalDecision 的 h）。"""
+    return record['ge_top'] >= 0.99995 and record['conf'] == 0
+
+
+def _naga_eval_is_bad(cfg: dict, record: dict, adj_max: float = 0.0) -> bool:
+    """fe.QK：显式 flag 优先；否则 byFlag 用 loss/conf 阈值，byAdj 用 adj 阈值。
+
+    调用方必须先处理 same（官方在 same 时仍计数，但强制 conf/loss=0；bad 判定
+    使用原始 record，因此这里也保留原始值，由汇总阶段清零）。
+    """
+    if record.get('flag') is not None:
+        return bool(record['flag'])
+    if cfg['by_flag']:
+        loss_ge = cfg['loss_ge']
+        conf_ge = cfg['conf_ge']
+        if loss_ge is None or conf_ge is None:
+            # loss11 但阈值未随报告下发：官方 JS 会退化为 Infinity（永不命中），
+            # 这里同样不能拿 0.6/0.95 顶替。
+            return False
+        return record['loss'] >= loss_ge and record['conf'] >= conf_ge
+    if cfg['enabled']:
+        # byAdj：a.adj < adjLt（adj 是该行动校正后的推荐度，不是与最佳的差）。
+        return record['adj'] < cfg['adj_lt']
+    return record['conf'] > cfg['conf_gt']
+
+
+def _naga_eval_next_non_dora(game: list, idx: int):
+    """Qe.Ge：从 idx+1 起跳过 reach_accepted/dora，返回第一个后续 turn。"""
+    for turn in game[idx + 1:]:
+        msg = turn.get('info', {}).get('msg') or {}
+        if msg.get('type') not in ('reach_accepted', 'dora'):
+            return turn
+    return None
+
+
+def _naga_eval_huro_probabilities(turn: dict, seat: int, model_idx: int) -> dict:
+    """fe.Oi 视图下某家对模型的鸣牌/和了概率（/1e4），用于 Xe 特殊排除。"""
+    huro = turn.get('huro') or {}
+    row = huro.get(str(seat), huro.get(seat))
+    out = {}
+    if isinstance(row, list) and model_idx < len(row) and isinstance(row[model_idx], dict):
+        for action, value in row[model_idx].items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                out[int(action)] = value / 10000
+    hora = turn.get('hora') or {}
+    win_row = hora.get(str(seat), hora.get(seat))
+    if isinstance(win_row, list) and model_idx < len(win_row):
+        value = win_row[model_idx]
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[6] = value / 10000
+    return out
+
+
+def _naga_eval_react_excluded(game: list, idx: int, actor: int,
+                              end_msgs: list, model_idx: int) -> bool:
+    """Qe.Xe：在“他家打牌后”的反应判断里排除特殊防守/鸣牌情形。
+
+    仅当当前 turn 是 dahai、下一有效 turn 是 actor 的 pon/daiminkan，且该模型
+    对这次鸣牌存在 1/2/3 类概率时排除；若后面没有有效 turn，则只在“actor 未和了
+    而别人家和了”时排除。官方用这一规则避免把打牌后的鸣牌/防守判断重复计入。
+    """
+    turn = game[idx]
+    msg = turn.get('info', {}).get('msg') or {}
+    if msg.get('type') != 'dahai':
+        return False
+    nxt = _naga_eval_next_non_dora(game, idx)
+    if nxt is None:
+        horas = [m for m in (end_msgs or []) if isinstance(m, dict) and m.get('type') == 'hora']
+        if horas:
+            return (any(m.get('actor') != actor for m in horas)
+                    and not any(m.get('actor') == actor for m in horas))
+        return False
+    nxt_msg = nxt.get('info', {}).get('msg') or {}
+    # 官方 Xe: `!(o.actor===i || !["pon","daiminkan"].includes(o.type))` 才继续，
+    # 即下一动作必须是**别家**（actor != reactor）的 pon/daiminkan：reactor
+    # 自己没有鸣这次时，其对该打牌的“见送り”判断要排除。
+    if nxt_msg.get('actor') == actor or nxt_msg.get('type') not in ('pon', 'daiminkan'):
+        return False
+    probs = _naga_eval_huro_probabilities(turn, actor, model_idx)
+    return any(action in probs for action in (1, 2, 3))
+
+
+def _naga_eval_dahai_record(turn: dict, model_idx: int, tile) -> dict | None:
+    """从 dahai_adj/ge_top/bad_conf/loss/flag 取实际切牌的 eval 记录。
+
+    原始形状（fe.u）：``field[model][row][tile]``，row 0 = 通常打牌、
+    row 1 = 立直打牌；tile 用 34 下标，赤 5m/5p/5s 分别用 34/35/36。
+    同一牌在两行都可能有值。实际动作是立直声明（``msg.type == 'reach'``）时
+    取 row 1，否则取 row 0；对应行缺失时不跨 row 猜测。
+    """
+    if tile is None or tile == '?':
+        return None
+    if tile not in _naga_B:
+        raise ValueError('Invalid NAGA eval discard')
+    normal_idx = int(_naga_B[tile])
+    detail_idx = {'5mr': 34, '5pr': 35, '5sr': 36}.get(tile, normal_idx)
+    msg = (turn.get('info') or {}).get('msg') or {}
+    row = 1 if msg.get('type') == 'reach' else 0
+
+    def row_value(container):
+        if not isinstance(container, list) or model_idx >= len(container):
+            return None
+        model_rows = container[model_idx]
+        if not isinstance(model_rows, list) or row >= len(model_rows):
+            return None
+        values = model_rows[row]
+        if not isinstance(values, list) or detail_idx >= len(values):
+            return None
+        return values[detail_idx]
+
+    def pick(container):
+        value = row_value(container)
+        if value is None:
+            return None
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not math.isfinite(value) or value < 0):
+            raise ValueError('Invalid NAGA dahai eval value')
+        return value / 10000
+
+    adj = pick(turn.get('dahai_adj'))
+    if adj is None:
+        return None
+    flag = row_value(turn.get('dahai_flag'))
+    return {
+        'adj': adj,
+        'ge_top': pick(turn.get('dahai_ge_top')),
+        'conf': pick(turn.get('dahai_bad_conf')),
+        'loss': pick(turn.get('dahai_loss')),
+        'flag': flag if isinstance(flag, bool) else None,
+    }
+
+
+def _naga_eval_stats(pred: list, naga_types: dict, eval_info=None,
+                     report_info=None, player_names=None) -> dict:
+    """计算官方 loss 口径的评估统计（独立于现有 accuracy/rate/bad_rate）。
+
+    参数
+    ----
+    pred : list[list[dict]]
+        原始（未规范化也可）``report['pred']``，保留 eval_* 字段。
+    naga_types : dict
+        model idx -> 类型名；str/int key 均可。
+    eval_info : dict | None
+        新版 ``report['eval_info']``，提供 ``types[i].bad_rule/pt_mult/scope``
+        以及顶层 ``bad_rule``。没有它时只对显式 ``rule == "loss11"`` 的类型
+        启用 loss 判定；其余类型返回 ``available=False``，绝不臆造阈值。
+    report_info : dict | None
+        ``report['report_info']``。官方 1.3.29 的 pt 倍率完全由
+        ``eval_info.types[i].pt_mult``（缺省 30）决定；report_info 仅用于
+        调用方核对段位 pt 配置，本函数不据此改倍率。
+    player_names : list[str] | None
+        若给出，额外按玩家名返回与 parse_report 相同的 key 结构。
+
+    返回
+    ----
+    ``{seat: {model_idx: {...}}}``；每个模型条目：
+
+    - ``available``: 该类型是否存在 eval 数据（不代表已启用 loss 阈值）。
+    - ``enabled``: 是否满足官方 fe.o（loss11 或下发了 loss_ge/conf_ge）。
+      False 时 ``loss_bad_count/rate`` 走 conf_gt（默认 .5）的旧 rec 口径，
+      调用方不应把它当成官方“損失悪手”。
+    - ``loss_bad_rate``: 0..1（官方 lossBadRate / 100），无判断时 None。
+    - ``mean_bad_conf``: 0..1，same 记 0；无判断时 None。
+    - ``total_loss_pt``: sum(max(0, loss)) * pt_mult；无判断时 None。
+    - ``mean_loss_pt``: total_loss_pt / eval_count；无判断时 None。
+    - ``eval_count``: own + react 判断数（分母）；不可用时为 0。
+    - ``loss_bad_count``: 命中 bad_rule 的判断数（核对用）。
+    - ``own_count`` / ``react_count`` / ``same_count`` / ``pt_mult`` / ``scope``。
+    - ``dahai_only``: 仅自己打牌且有 ``dahai_*`` 记录的子集，始终可核对。
+    - ``dahai_only.loss_bad_rate/mean_bad_conf/total_loss_pt/mean_loss_pt/eval_count``。
+
+    旧报告没有任何 eval 字段时：所有数值为 None、``available=False``，而不是 0。
+
+    已知边界：react 排除已实现 Qe.Xe（dahai 后 pon/daiminkan 且模型 huro
+    1/2/3 概率存在，以及终局无后续动作的和了判断）。但 Xe 依赖的 ``huro`` /
+    ``hora`` 必须是**未过 fe.u 校正**的原始 1e4 概率；本函数直接读原始报告，
+    因此与官方 ``Je(... eval_info)`` 校正后再判断可能有边界差异。缺少这些结构
+    时无法证明“不应排除”，此时全判断分母可能偏大；``dahai_only`` 不受影响。
+    """
+    models = []
+    for key in naga_types:
+        try:
+            models.append(int(key))
+        except (TypeError, ValueError):
+            continue
+    configs = {i: _naga_eval_type_config(eval_info, i) for i in models}
+    stats = {}
+    for seat in range(4):
+        stats[seat] = {}
+        for model_idx in models:
+            cfg = configs[model_idx]
+            stats[seat][model_idx] = {
+                'available': False,
+                'loss_bad_rate': None,
+                'mean_bad_conf': None,
+                'total_loss_pt': None,
+                'mean_loss_pt': None,
+                'eval_count': 0,
+                'loss_bad_count': 0,
+                'own_count': 0,
+                'react_count': 0,
+                'same_count': 0,
+                'pt_mult': cfg['pt_mult'],
+                'scope': cfg['scope'],
+                'dahai_only': {
+                    'loss_bad_rate': None,
+                    'mean_bad_conf': None,
+                    'total_loss_pt': None,
+                    'mean_loss_pt': None,
+                    'eval_count': 0,
+                    'loss_bad_count': 0,
+                },
+                '_sum_conf': 0.0,
+                '_sum_loss': 0.0,
+                '_dahai_sum_conf': 0.0,
+                '_dahai_sum_loss': 0.0,
+            }
+
+    any_eval_field = False
+    for game in pred or []:
+        if not isinstance(game, list):
+            continue
+        end_msgs = []
+        if game:
+            end_msgs = ((game[0].get('info') or {}).get('msg') or {}).get('end_msgs') or []
+        for idx, turn in enumerate(game):
+            if not isinstance(turn, dict):
+                continue
+            msg = (turn.get('info') or {}).get('msg') or {}
+            msg_type = msg.get('type')
+            actor = msg.get('actor')
+            if type(actor) is not int or actor not in range(4):
+                actor = None
+
+            # ---- own：tsumo/chi/pon，未立直，evalReal[model] ----
+            if (msg_type in ('tsumo', 'chi', 'pon') and actor is not None
+                    and not msg.get('reached')):
+                real_rows = turn.get('eval_real')
+                if isinstance(real_rows, list):
+                    any_eval_field = True
+                    for model_idx in models:
+                        if model_idx >= len(real_rows) or real_rows[model_idx] is None:
+                            continue
+                        record = _naga_eval_record(real_rows[model_idx])
+                        if record is None:
+                            continue
+                        cfg = configs[model_idx]
+                        entry = stats[actor][model_idx]
+                        same = _naga_eval_is_same(record)
+                        bad = False if same and cfg['enabled'] else _naga_eval_is_bad(cfg, record)
+                        entry['available'] = True
+                        entry['own_count'] += 1
+                        entry['eval_count'] += 1
+                        entry['same_count'] += int(same)
+                        entry['loss_bad_count'] += int(bad)
+                        entry['_sum_conf'] += 0.0 if same else record['conf']
+                        loss = 0.0 if same else max(0.0, record['loss'])
+                        entry['_sum_loss'] += loss
+
+            # ---- react：dahai/kakan 后他家的 evalHuroReal[seat][model] ----
+            if msg_type in ('dahai', 'kakan'):
+                huro_real = turn.get('huro_real')
+                if isinstance(huro_real, dict):
+                    any_eval_field = True
+                    for seat_key, rows in huro_real.items():
+                        try:
+                            react_seat = int(seat_key)
+                        except (TypeError, ValueError):
+                            continue
+                        if react_seat not in range(4) or not isinstance(rows, list):
+                            continue
+                        for model_idx in models:
+                            if model_idx >= len(rows) or rows[model_idx] is None:
+                                continue
+                            record = _naga_eval_record(rows[model_idx])
+                            if record is None:
+                                continue
+                            entry = stats[react_seat][model_idx]
+                            if _naga_eval_react_excluded(game, idx, react_seat,
+                                                         end_msgs, model_idx):
+                                continue
+                            cfg = configs[model_idx]
+                            same = _naga_eval_is_same(record)
+                            bad = False if same and cfg['enabled'] else _naga_eval_is_bad(cfg, record)
+                            entry['available'] = True
+                            entry['react_count'] += 1
+                            entry['eval_count'] += 1
+                            entry['same_count'] += int(same)
+                            entry['loss_bad_count'] += int(bad)
+                            entry['_sum_conf'] += 0.0 if same else record['conf']
+                            loss = 0.0 if same else max(0.0, record['loss'])
+                            entry['_sum_loss'] += loss
+
+            # ---- dahai-only 子集：实际切牌的 dahai_* 记录 ----
+            # 官方 dahai() 处理 tsumo/chi/pon 的打牌，以及 reach 声明 turn
+            # （其 real_dahai 是立直切牌，eval 行 1）。
+            if (actor is not None and msg_type in ('tsumo', 'chi', 'pon', 'reach')
+                    and not msg.get('reached') and msg.get('real_dahai')
+                    and msg.get('real_dahai') != '?'):
+                for model_idx in models:
+                    record = _naga_eval_dahai_record(turn, model_idx, msg['real_dahai'])
+                    if record is None:
+                        continue
+                    entry = stats[actor][model_idx]
+                    same = _naga_eval_is_same(record)
+                    cfg = configs[model_idx]
+                    bad = False if same and cfg['enabled'] else _naga_eval_is_bad(cfg, record)
+                    entry['dahai_only']['eval_count'] += 1
+                    entry['dahai_only']['loss_bad_count'] += int(bad)
+                    entry['_dahai_sum_conf'] += 0.0 if same else record['conf']
+                    entry['_dahai_sum_loss'] += 0.0 if same else max(0.0, record['loss'])
+
+    for seat in range(4):
+        for model_idx in models:
+            entry = stats[seat][model_idx]
+            # 只有启用 loss 规则的类型才输出“损失恶手”；但 eval 计数和 loss/conf
+            # 对旧模型仍有核对价值，故 available 只表示有数据，enabled 另行记录。
+            entry['enabled'] = configs[model_idx]['enabled']
+            count = entry['eval_count']
+            if count:
+                entry['loss_bad_rate'] = entry['loss_bad_count'] / count
+                entry['mean_bad_conf'] = entry['_sum_conf'] / count
+                entry['total_loss_pt'] = entry['_sum_loss'] * entry['pt_mult']
+                entry['mean_loss_pt'] = entry['_sum_loss'] / count * entry['pt_mult']
+            dc = entry['dahai_only']
+            dc_count = dc['eval_count']
+            if dc_count:
+                dc['loss_bad_rate'] = dc['loss_bad_count'] / dc_count
+                dc['mean_bad_conf'] = entry['_dahai_sum_conf'] / dc_count
+                dc['total_loss_pt'] = entry['_dahai_sum_loss'] * entry['pt_mult']
+                dc['mean_loss_pt'] = entry['_dahai_sum_loss'] / dc_count * entry['pt_mult']
+            entry.pop('_sum_conf', None)
+            entry.pop('_sum_loss', None)
+            entry.pop('_dahai_sum_conf', None)
+            entry.pop('_dahai_sum_loss', None)
+            if not any_eval_field and entry['eval_count'] == 0:
+                entry['available'] = False
+
+    if player_names:
+        named = {}
+        for seat, name in enumerate(player_names[:4]):
+            if name not in named:
+                named[name] = {}
+            for model_idx, entry in stats[seat].items():
+                type_name = naga_types.get(model_idx, naga_types.get(str(model_idx), model_idx))
+                named[name][type_name] = entry
+        return {'by_seat': stats, 'by_player': named}
+    return stats
 
 
 def _parse_report_from_var_dict(variables_dict: dict) -> dict:
@@ -943,6 +1478,11 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
     naga_types = {int(k): v for k, v in naga_types.items()}
     one_naga_idx = list(naga_types.keys())[0]  # 当不需要指定nagaType的时候，随便用一个
     similarity = _naga_similarity_stats(variables_dict['pred'], naga_types)
+    eval_stats = _naga_eval_stats(
+        variables_dict['pred'], naga_types,
+        eval_info=variables_dict.get('evalInfo'),
+        report_info=variables_dict.get('reportInfo'),
+    )
     player_seats = {name: seat for seat, name in enumerate(player_names)}
 
     # 恶手解析
@@ -1116,6 +1656,8 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
                 sum_prob = sum(turn['dahai_pred'][naga_idx])
                 if sum_prob == 0:
                     continue
+                # Keep the legacy argmax-based bad-info/difficulty analysis;
+                # official accuracy/bad-rate are computed independently below.
                 norm_pred = np.array(turn['dahai_pred'][naga_idx]) / sum_prob
                 pred = np.argmax(norm_pred)
                 naga_player_pred.append(pred)
@@ -1211,11 +1753,38 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
                     'common_bad_rate': round(common_bad_moves[k] / decision_count[k], 3),  # 新增：写入统计结果
                     'common_diff_rate': round(common_diff_moves[k] / decision_count[k], 3),  # 新增：写入统计结果
                 }
+            # Accuracy uses per-model eligible decisions; similarity and rec
+            # bad-rate use the seat's full discard count even when a new model
+            # skips a win/kyushu/kan first candidate (zero loss for that turn).
+            model_count = (similarity['counts'][player_seats[k]]
+                           if similarity['new_types'][naga_idx] else decision_count[k])
+            seat = player_seats[k]
+            ev = eval_stats[seat][naga_idx]
             ret[k][naga_name] = {
-                'accuracy': round(decision_same[naga_name][k] / decision_count[k], 3),
+                'accuracy': round(1 - similarity['mismatch'][seat][naga_idx] / model_count, 3)
+                            if model_count else 0.0,
                 'difficulty': round(difficulty_rate[naga_name][k] / decision_count[k], 3),
-                'rate': round(similarity['rates'][player_seats[k]][naga_idx], 3),
-                'bad_rate': round(bad_moves[naga_name][k] / decision_count[k], 3),
+                # Current official `rate` is loss-adjusted when eval data exists.
+                # Until the adjusted loss formula is fully verified, keep the
+                # legacy raw value separately and expose it as raw; do not
+                # fabricate the adjusted similarity from loss_pt.
+                'rate': round(similarity['adjusted_rates'][seat][naga_idx], 3)
+                        if ev['available'] else round(similarity['rates'][seat][naga_idx], 3),
+                'rate_raw': round(similarity['rates'][seat][naga_idx], 3),
+                'bad_rate': round(similarity['bad'][seat][naga_idx] / decision_count[k], 3)
+                            if decision_count[k] else 0.0,
+                'bad_rate_raw': round(similarity['bad'][seat][naga_idx] / decision_count[k], 3)
+                            if decision_count[k] else 0.0,
+                'loss_bad_rate': round(ev['loss_bad_rate'], 3)
+                                 if ev['enabled'] and ev['loss_bad_rate'] is not None else None,
+                'mean_bad_conf': round(ev['mean_bad_conf'], 3)
+                                 if ev['mean_bad_conf'] is not None else None,
+                'total_loss_pt': round(ev['total_loss_pt'], 3)
+                                 if ev['total_loss_pt'] is not None else None,
+                'mean_loss_pt': round(ev['mean_loss_pt'], 3)
+                                 if ev['mean_loss_pt'] is not None else None,
+                'eval_count': ev['eval_count'] if ev['available'] else None,
+                'loss_bad_count': ev['loss_bad_count'] if ev['enabled'] else None,
                 'bad_info': bad_moves_info[naga_name][k],
                 'deal_in_avoided_count': deal_in_avoided_count[naga_name][k],
             }
