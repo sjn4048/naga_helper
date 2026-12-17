@@ -792,6 +792,8 @@ def parse_report_from_data(data: dict) -> dict:
 
 def _naga_tile_index(tile: str) -> int:
     if tile in _naga_B:
+        # 5mr/5pr/5sr have float ordering keys in _naga_B but share the
+        # normal five's 34-dimensional probability index.
         return int(_naga_B[tile])
     raise ValueError('Invalid NAGA tile')
 
@@ -900,12 +902,12 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
             real_idx = _naga_tile_index(real)
             counts[seat] += 1
             for i in models:
+                adj_container = turn.get('dahai_adj')
                 recommended = slot_model(msg.get('pred_dahai'), i)
                 if recommended is None:
                     raw = slot_model(turn.get('dahai_pred'), i)
-                    detail = slot_model(turn.get('dahai_detail'), i)
                     if ((any(raw) if isinstance(raw, list) else False)
-                            or detail is not None):
+                            or slot_model(turn.get('dahai_detail'), i) is not None):
                         raise ValueError('Missing NAGA recommended discard')
                     continue
                 if recommended not in _naga_B or recommended == '?':
@@ -916,7 +918,28 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
                         continue
                 detail = slot_model(turn.get('dahai_detail'), i)
                 raw = slot_model(turn.get('dahai_pred'), i)
-                if detail is not None:
+                # Current reports keep raw probabilities in dahai_pred and the
+                # two-row detail for the legacy/reach view. Do not reconstruct
+                # raw from detail: that changes the official raw NAGA degree.
+                if adj_container is not None and (raw is None or (detail is not None and not any(raw))):
+                    # For loss-enabled types Qe.dahai reads evalDahai.raw;
+                    # new models carry that raw array in dahai_adj.
+                    if True:
+                        values = [0] * 34
+                        adj_rows_for_raw = slot_model(adj_container, i)
+                        if isinstance(adj_rows_for_raw, list):
+                            for row in adj_rows_for_raw[:2]:
+                                if not isinstance(row, list):
+                                    continue
+                                for idx in range(min(37, len(row))):
+                                    value = row[idx]
+                                    if value is None:
+                                        continue
+                                    target = {34: 4, 35: 13, 36: 22}.get(idx, idx)
+                                    if target < 34:
+                                        values[target] += value
+                elif detail is not None:
+                    # Legacy reports retain the original detail reconstruction.
                     if not isinstance(turn.get('dahai_pred'), list):
                         raise ValueError('Missing NAGA similarity discard array')
                     values = _dahai_detail_to_pred(detail)
@@ -929,19 +952,13 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
                 else:
                     raise ValueError('Invalid NAGA similarity discard probabilities')
                 predicted_idx = _naga_tile_index(recommended)
-                p_real = values[real_idx] / 10000
-                p_pred = values[predicted_idx] / 10000
+                p_raw_real = values[real_idx] / 10000
+                p_raw_pred = values[predicted_idx] / 10000
+                p_real, p_pred = p_raw_real, p_raw_pred
                 covered[seat][i] |= any(values)
-                if real_idx != predicted_idx:
-                    losses[seat][i] += abs(p_real - p_pred)
-                    mismatch[seat][i] += 1
-                    if p_real < 0.05:
-                        bad[seat][i] += 1
-                # Official fe.u: adj[m][row][tile] is already a 34-vector.
-                # Do not fold red-five extensions 34/35/36 into indices 4/13/22.
-                adj_container = turn.get('dahai_adj')
+
                 adj_rows = slot_model(adj_container, i) if adj_container is not None else None
-                if isinstance(adj_rows, list) and len(adj_rows) >= 2:
+                if isinstance(adj_rows, list):
                     adj_values = []
                     for tile_idx in (real_idx, predicted_idx):
                         total = 0.0
@@ -949,8 +966,6 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
                         for row in adj_rows[:2]:
                             if not isinstance(row, list):
                                 continue
-                            # fe.u folds each red-five extension into its normal
-                            # index while building the 34-vector adj values.
                             indices = {4: (4, 34), 13: (13, 35), 22: (22, 36)}.get(
                                 tile_idx, (tile_idx,))
                             for idx in indices:
@@ -959,7 +974,20 @@ def _naga_similarity_stats(pred: list, naga_types: dict) -> dict:
                                     found = True
                         adj_values.append(total if found else None)
                     if adj_values[0] is not None and adj_values[1] is not None:
-                        adjusted_losses[seat][i] += abs(adj_values[0] - adj_values[1])
+                        p_real, p_pred = adj_values
+                        adjusted_losses[seat][i] += abs(p_real - p_pred)
+                    else:
+                        # A missing adjusted recommendation is not a zero-loss
+                        # mismatch: official skips this turn's loss difference.
+                        pass
+                else:
+                    # No adjusted view for this model/turn: use raw loss.
+                    adjusted_losses[seat][i] += abs(p_raw_real - p_raw_pred)
+                if real_idx != predicted_idx:
+                    losses[seat][i] += abs(p_raw_real - p_raw_pred)
+                    mismatch[seat][i] += 1
+                    if p_raw_real < 0.05:
+                        bad[seat][i] += 1
     rates = [{i: (counts[s] - losses[s][i]) / counts[s] * 100
               if counts[s] and covered[s][i] else 0.0 for i in models}
              for s in range(4)]
@@ -1198,8 +1226,10 @@ def _naga_eval_dahai_record(turn: dict, model_idx: int, tile) -> dict | None:
     flag = row_value(turn.get('dahai_flag'))
     return {
         'adj': adj,
-        'ge_top': pick(turn.get('dahai_ge_top')),
-        'conf': pick(turn.get('dahai_bad_conf')),
+        # fe.u's dahai conversion initializes a missing ge array to zero.
+        # New loss-only reports omit dahai_ge_top; null tiles also map to 0.
+        'ge_top': pick(turn.get('dahai_ge_top')) or 0.0,
+        'conf': pick(turn.get('dahai_bad_conf')) or 0.0,
         'loss': pick(turn.get('dahai_loss')),
         'flag': flag if isinstance(flag, bool) else None,
     }
@@ -1432,6 +1462,7 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
     """
     import copy
     variables_dict = copy.deepcopy(variables_dict)
+    _original_pred_for_similarity = copy.deepcopy(variables_dict.get('pred') or [])
     _normalize_pred_formats(variables_dict)
 
     stc = Shanten()
@@ -1479,7 +1510,16 @@ def _parse_report_from_var_dict(variables_dict: dict) -> dict:
         raise NotImplementedError('Does not support oldest naga reports')
     naga_types = {int(k): v for k, v in naga_types.items()}
     one_naga_idx = list(naga_types.keys())[0]  # 当不需要指定nagaType的时候，随便用一个
-    similarity = _naga_similarity_stats(variables_dict['pred'], naga_types)
+    # _normalize_pred_formats fills legacy dahai_pred from dahai_detail for
+    # bad-info/difficulty. Official raw similarity instead reads the original
+    # evalDahai.raw (dahai_adj for new models), so pass a deep-copied pred with
+    # the normalized arrays removed where they were originally absent.
+    similarity_pred = copy.deepcopy(variables_dict['pred'])
+    for original, raw_pred in zip(_original_pred_for_similarity, similarity_pred):
+        for orig_turn, sim_turn in zip(original, raw_pred):
+            if 'dahai_pred' in orig_turn:
+                sim_turn['dahai_pred'] = copy.deepcopy(orig_turn.get('dahai_pred'))
+    similarity = _naga_similarity_stats(similarity_pred, naga_types)
     eval_stats = _naga_eval_stats(
         variables_dict['pred'], naga_types,
         eval_info=variables_dict.get('evalInfo'),
