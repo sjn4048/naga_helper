@@ -1091,9 +1091,11 @@ def _naga_eval_is_bad(cfg: dict, record: dict, adj_max: float = 0.0) -> bool:
             # 这里同样不能拿 0.6/0.95 顶替。
             return False
         return record['loss'] >= loss_ge and record['conf'] >= conf_ge
-    if cfg['enabled']:
+    if cfg['enabled'] and not cfg['by_flag']:
         # byAdj：a.adj < adjLt（adj 是该行动校正后的推荐度，不是与最佳的差）。
         return record['adj'] < cfg['adj_lt']
+    if cfg['enabled']:
+        return False
     return record['conf'] > cfg['conf_gt']
 
 
